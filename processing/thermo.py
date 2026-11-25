@@ -27,6 +27,145 @@ from processing.instrument import Instrument
 from toolbox.utils import pl_simplify_dtypes
 
 
+# ---------------------------------------------------------------------------
+# Thermo 49i / 49C automatic ozone QC (integrated; no thermo_flags.py needed)
+#
+# Instrument-specific status words are interpreted according to the Thermo 49i
+# and 49C manuals. QC convention: 0 valid, 1 invalid, 2 uncertain/transient.
+# The 49i ozonator status bit (0x00100000) is ignored: some stations have
+# physically removed the optional ozonator, but its configured status remains.
+# The original instrument "flags" string is retained for diagnostics.
+# ---------------------------------------------------------------------------
+
+VALID = 0
+INVALID = 1
+UNCERTAIN = 2
+
+_REMOTE_MODE_BIT = 0x10000000
+_OZONATOR_ON_BIT = 0x00100000  # 49i ONLY; diagnostic, not a QC condition
+_ALARM_MASK = 0x0000FFFF
+
+# Normal 49i sample-mode / ppb / compensation-on after masking ozonator.
+_49I_NORMAL_STATUS = 0x0C000000
+_49C_NORMAL_STATUS = 0x0C000000
+
+# 49i routine measurements may carry these two intensity-low alarms.
+# Each bit may clear without reducing data quality.
+_49I_TOLERATED_ALARMS = 0x00005000
+
+_ALARM_NAMES = {
+    "49i": (
+        "bench_temperature",
+        "bench_lamp_temperature",
+        "ozone_lamp_temperature",
+        "pressure",
+        "flow_a",
+        "flow_b",
+        "intensity_a",
+        "intensity_b",
+    ),
+    "49c": (
+        "bench_temperature",
+        "bench_lamp_temperature",
+        "pressure",
+        "flow_a",
+        "flow_b",
+        "intensity_a",
+        "intensity_b",
+        "o3_concentration",
+    ),
+}
+_ALARM_STATES = {1: "low", 2: "high", 3: "undefined"}
+
+
+def normalize_thermo_flags(raw: object) -> int | None:
+    """Parse hex word, allowing 0x prefix / extra leading 0 and any case.
+
+    The raw hexadecimal flag is preserved separately in the Parquet file.
+    """
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    if value.lower().startswith("0x"):
+        value = value[2:]
+    if len(value) == 9 and value.startswith("0"):
+        value = value[1:]
+    if not 1 <= len(value) <= 8 or re.fullmatch(r"[0-9a-fA-F]+", value) is None:
+        return None
+    return int(value, 16)
+
+
+def _model_name(model: str) -> str:
+    return model.strip().lower().replace("tei", "")
+
+
+def decode_thermo_alarms(raw: object, model: str) -> dict[str, str] | None:
+    """Return model-specific active low/high/undefined alarm conditions."""
+    names = _ALARM_NAMES.get(_model_name(model))
+    word = normalize_thermo_flags(raw)
+    if names is None or word is None:
+        return None
+    return {
+        name: _ALARM_STATES[code]
+        for index, name in enumerate(names)
+        if (code := (word >> (2 * index)) & 0b11)
+    }
+
+
+
+def thermo_ozonator_is_on(raw: object, model: str) -> bool:
+    """True only when a 49i word *explicitly* reports ozonator ON.
+
+    49C does not document this same ozonator-status bit, so this function
+    returns False for 49C. That does not assert the physical ozonator is off.
+    """
+    word = normalize_thermo_flags(raw)
+    return _model_name(model) == "49i" and word is not None and bool(word & _OZONATOR_ON_BIT)
+
+
+def classify_thermo_flags(raw: object, model: str) -> int:
+    """Classify one 49i or 49C status word for ambient ozone observations.
+
+    49i policy:
+    1. Ignore ozonator status entirely (including when instrument reports ON).
+    2. Unknown status / non-sample mode -> UNCERTAIN.
+    3. No unexpected alarms -> VALID (allowing intensity-low baseline bits).
+    4. Isolated bench temperature HIGH (0x0002) or bench-lamp temperature
+       LOW (0x0004) -> UNCERTAIN (user-specified policy).
+    5. Other unexpected alarms, including bench temperature LOW -> INVALID.
+
+    49C follows its own, pre-existing QC mapping.
+    """
+    model = _model_name(model)
+    word = normalize_thermo_flags(raw)
+    if model not in _ALARM_NAMES or word is None:
+        return UNCERTAIN
+
+    status = word & ~(_REMOTE_MODE_BIT | _ALARM_MASK)
+    alarms = word & _ALARM_MASK
+
+    if model == "49i":
+        # The optional ozonator may have been physically removed but is still
+        # reported as enabled. Never use its status bit as a QC criterion.
+        status &= ~_OZONATOR_ON_BIT
+        if status != _49I_NORMAL_STATUS:
+            return UNCERTAIN
+        unexpected = alarms & ~_49I_TOLERATED_ALARMS
+        if unexpected == 0:
+            return VALID
+        if unexpected in (0x0002, 0x0004):
+            return UNCERTAIN
+        return INVALID
+
+    if status != _49C_NORMAL_STATUS:
+        return UNCERTAIN
+    if alarms == 0:
+        return VALID
+    if alarms == 0x0004:
+        return UNCERTAIN
+    return INVALID
+
+
 class Thermo(Instrument):
     """Processor for Thermo 49C and 49I ozone-analyser data files."""
 
@@ -192,7 +331,18 @@ class Thermo(Instrument):
                 configured_model,
             )
 
-        model = filename_model or configured_model
+        # A generic filename may be used in a 49i/49c station folder.
+        # Prefer the explicit filename, then the configured instrument name,
+        # and use an ancestor folder only if neither identifies the model.
+        parent_model = next(
+            (
+                candidate
+                for folder in path.parents
+                if (candidate := self._normalize_model_name(folder.name)) is not None
+            ),
+            None,
+        )
+        model = filename_model or configured_model or parent_model
         if model is None:
             raise ValueError(
                 "Could not determine Thermo model. Use Thermo(name='49c'), "
@@ -536,6 +686,31 @@ class Thermo(Instrument):
         # when it has no information so legacy and modern 49C schemas align.
         if "hio3" in df.columns and df["hio3"].null_count() == df.height:
             df = df.drop("hio3")
+
+        # Automatic O3 QC uses the instrument model, not the station.
+        # The ozonator status bit of the 49i is informational only.
+        calculated_qc = pl.Series(
+            "__thermo_calculated_f_o3",
+            [classify_thermo_flags(raw, model) for raw in df["flags"].to_list()],
+            dtype=pl.Int8,
+        )
+        if "f_o3" not in df.columns:
+            df = df.with_columns(calculated_qc.rename("f_o3"))
+        else:
+            # Keep incoming manual/non-null QC; fill only missing flags.
+            df = df.with_columns(calculated_qc)
+            existing_qc = (
+                pl.col("f_o3")
+                .cast(pl.Utf8, strict=False)
+                .str.strip_chars()
+                .replace("", None)
+                .cast(pl.Int8, strict=True)
+            )
+            df = df.with_columns(
+                pl.coalesce(existing_qc, pl.col("__thermo_calculated_f_o3"))
+                .cast(pl.Int8)
+                .alias("f_o3")
+            ).drop("__thermo_calculated_f_o3")
 
         canonical = list(self._LEGACY_HEADERS[model])
         if "hio3" not in df.columns:
