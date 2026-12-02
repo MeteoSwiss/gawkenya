@@ -3,22 +3,6 @@
 
 Drop into gawkenya/toolbox/plot_full_year_data.py. Requires polars and matplotlib.
 Data are read from a sibling gawkenyadata repository by default.
-
-``
-python toolbox/plot_full_year_data.py \
-    --station mkn \
-    --instrument g2401 \
-    --variable CO2_dry \
-    --year 2025 \
-    --unit ppm \
-    --output mkn_co2_2025.png
-
-python toolbox/plot_full_year_data.py --station mkn --instrument g2401 --variable CO2_dry --year 2026 --unit ppm --output /product_data/data/pay/Kenya/git/gawkenyadata/plots/mkn_co2_2025.png
-
-python toolbox/plot_full_year_data.py --station buc --instrument 49i --variable o3 --year 2026 --unit ppb --output /product_data/data/pay/Kenya/git/gawkenyadata/plots/buc_o3_2026.png
-
-``
-
 """
 
 from __future__ import annotations
@@ -76,33 +60,49 @@ def read_data(files: list[Path], variable: str, year: int, flags: str):
     """Read only dtm, variable and its flag; return sorted Polars frame."""
     import polars as pl
 
-    scans = []
+    frames = []
     missing_flag = 0
     for path in files:
-        schema = pl.read_parquet_schema(path)
-        if variable not in schema:
-            print(f"Skipping {path}: no column {variable!r}", file=sys.stderr)
-            continue
-        if "dtm" not in schema:
-            raise ValueError(f"Missing timestamp column 'dtm' in {path}")
-        flag_name = f"f_{variable}"
-        if flag_name in schema:
-            flag_expr = pl.col(flag_name).cast(pl.Int16, strict=False).alias("flag")
-        else:
-            missing_flag += 1
-            flag_expr = pl.lit(None).cast(pl.Int16).alias("flag")
-        scans.append(pl.scan_parquet(path).select(
-            pl.col("dtm"),
-            pl.col(variable).cast(pl.Float64, strict=False).alias("value"),
-            flag_expr,
-        ))
-    if not scans:
+        try:
+            schema = pl.read_parquet_schema(path)
+            if variable not in schema:
+                print(f"Skipping {path}: no column {variable!r}", file=sys.stderr)
+                continue
+            if "dtm" not in schema:
+                raise ValueError("Missing timestamp column 'dtm'")
+            flag_name = f"f_{variable}"
+            columns = ["dtm", variable]
+            if flag_name in schema:
+                columns.append(flag_name)
+                flag_expr = pl.col(flag_name).cast(pl.Int16, strict=True)
+            else:
+                missing_flag += 1
+                flag_expr = pl.lit(None, dtype=pl.Int16)
+
+            # Materialize each file independently: monthly Parquet schemas
+            # may differ in timestamp units, timezone and numeric types.
+            frame = pl.read_parquet(path, columns=columns)
+            dtype = frame.schema["dtm"]
+            dtm = pl.col("dtm")
+            if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
+                dtm = dtm.dt.convert_time_zone("UTC").dt.replace_time_zone(None)
+            elif dtype == pl.String:
+                dtm = dtm.str.to_datetime(time_zone="UTC").dt.replace_time_zone(None)
+            elif not isinstance(dtype, pl.Datetime) and dtype != pl.Date:
+                raise ValueError(f"Unsupported dtm type: {dtype}")
+            frame = (frame.select(
+                dtm.cast(pl.Datetime("us")).alias("dtm"),
+                pl.col(variable).cast(pl.Float64, strict=False).alias("value"),
+                flag_expr.alias("flag"),
+            ).filter(pl.col("dtm").dt.year() == year)
+             .filter(pl.col("value").is_finite()))
+            frames.append(frame)
+            print(f"  {path.name} ({path.parent.name}): {frame.height:,} observations")
+        except (pl.exceptions.PolarsError, ValueError, OSError) as exc:
+            raise ValueError(f"Cannot read {path}: {type(exc).__name__}: {exc}") from exc
+    if not frames:
         raise ValueError(f"Variable {variable!r} not found in any input file")
-    df = (pl.concat(scans, how="vertical_relaxed")
-          .filter(pl.col("dtm").dt.year() == year)
-          .filter(pl.col("value").is_finite())
-          .collect()
-          .sort("dtm"))
+    df = pl.concat(frames, how="vertical").sort("dtm")
     total = df.height
     if flags == "unflagged":
         df = df.filter((pl.col("flag") == 0) | pl.col("flag").is_null())

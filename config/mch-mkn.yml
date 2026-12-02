@@ -124,6 +124,20 @@ level2:
       label: left
       closed: left
   instruments:
+    ne300:
+      source_parquet: ne300
+      columns:
+        - "2450000"
+        - "2525000"
+        - "2635000"
+        - "2450090"
+        - "2525090"
+        - "2635090"
+      ne300_truncation_correction:
+        operation_column: "4035"
+        blue:  {wavelength_nm: 450, scattering: "2450000", backscatter: "2450090", a: 1.455, b: -0.189, backscatter_factor: 0.963}
+        green: {wavelength_nm: 525, scattering: "2525000", backscatter: "2525090", a: 1.434, b: -0.176, backscatter_factor: 0.971}
+        red:   {wavelength_nm: 635, scattering: "2635000", backscatter: "2635090", a: 1.403, b: -0.156, backscatter_factor: 0.968}
     tei49c:
       columns:
         - o3
